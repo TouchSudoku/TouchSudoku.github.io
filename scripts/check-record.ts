@@ -57,6 +57,22 @@ function bcToIndex(bc: string): number {
   return row * 9 + col
 }
 
+function splitTopLevelCommas(value: string): string[] {
+  const parts: string[] = []
+  let depth = 0
+  let start = 0
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === '(') depth++
+    if (value[i] === ')') depth--
+    if (value[i] === ',' && depth === 0) {
+      parts.push(value.slice(start, i))
+      start = i + 1
+    }
+  }
+  parts.push(value.slice(start))
+  return parts
+}
+
 function err(msg: string): void {
   process.stderr.write(`  ERROR: ${msg}\n`)
 }
@@ -203,41 +219,61 @@ function verifyBlock(block: string, blockIdx: number): { ok: boolean; touchCount
       const grid = new Grid(workingPuzzle)
       const moveLabel = `${label} move ${i + 1}`
       try {
-        const sol = Solution.fromString(`${answers[0]}=${logicPart}`)
-        const targets = sol.getTargets()
+        const clauses = splitTopLevelCommas(logicPart)
+        const hasParallelClues = answers.length > 1 && answers.length === clauses.length
+        const clueChecks = hasParallelClues
+          ? answers.map((answer, answerIndex) => {
+              const puzzle = workingPuzzle.split('')
+              answers.forEach((otherAnswer, otherIndex) => {
+                if (otherIndex !== answerIndex) {
+                  puzzle[bcToIndex(otherAnswer)] = otherAnswer[2]
+                }
+              })
+              return {
+                answer,
+                solution: Solution.fromString(`${answer}=${clauses[answerIndex]}`),
+                grid: new Grid(puzzle.join('')),
+              }
+            })
+          : [{
+              answer: answers[0],
+              solution: Solution.fromString(`${answers[0]}=${logicPart}`),
+              grid,
+            }]
 
-        // All pointer cells must be filled
-        for (const ptr of sol.getPointers()) {
-          if (ptr.isCell()) {
-            const ptrBc = ptr.getCells()[0]
-            if (grid.getCellNumber(ptrBc) === 0) {
-              err(`${moveLabel}: pointer cell ${ptrBc} is empty in current puzzle state`)
-              ok = false
+        for (const { answer, solution, grid: clueGrid } of clueChecks) {
+          const targets = solution.getTargets()
+
+          // All pointer cells must be filled
+          for (const ptr of solution.getPointers()) {
+            if (ptr.isCell()) {
+              const ptrBc = ptr.getCells()[0]
+              if (clueGrid.getCellNumber(ptrBc) === 0) {
+                err(`${moveLabel}: pointer cell ${ptrBc} is empty in current puzzle state`)
+                ok = false
+              }
             }
           }
-        }
 
-        // The primary answer (first) must be a valid candidate in one of the formal target units.
-        // Additional answers in multi-answer moves may be "bonus fills" inferred from the same
-        // clue (e.g. naked pair forced fills) — we only validate the primary answer's candidacy.
-        const primaryAns = answers[0]
-        const primaryBc    = primaryAns.slice(0, 2)
-        const primaryDigit = parseInt(primaryAns[2])
-        const matchingTarget = targets.find((tgt: any) => {
-          const tSol = grid.getTarget(tgt.getUnits(), primaryDigit)
-          return tSol && Grid.getEmptyBcs(tSol).includes(primaryBc)
-        })
-        if (!matchingTarget) {
-          err(`${moveLabel}: answer cell ${primaryBc} is not a valid candidate for digit ${primaryDigit} in any target unit`)
-          ok = false
-        }
+          const answerBc = answer.slice(0, 2)
+          const answerDigit = parseInt(answer[2])
+          const matchingTarget = targets.find((target: any) => {
+            const targetSolution = clueGrid.getTarget(target.getUnits(), answerDigit)
+            return targetSolution && Grid.getEmptyBcs(targetSolution).includes(answerBc)
+          })
+          if (!matchingTarget) {
+            err(`${moveLabel}: answer cell ${answerBc} is not a valid candidate for digit ${answerDigit} in any target unit`)
+            ok = false
+          }
 
-        if (sol.isConflict()) {
-          err(`${moveLabel}: clue conflict — pointer digit already in target unit`)
-          ok = false
+          if (solution.isConflict()) {
+            err(`${moveLabel}: clue conflict — pointer digit already in target unit`)
+            ok = false
+          }
         }
       } catch (e: any) {
-        warn(`${moveLabel}: clue parse error — ${e.message}`)
+        err(`${moveLabel}: clue validation failed — ${e.message}`)
+        ok = false
       }
     }
 

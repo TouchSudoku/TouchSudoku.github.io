@@ -131,6 +131,10 @@ jobs:
             echo "${DELIM}" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Fail workflow on invalid record
+        if: steps.handle-result.outputs.status == 'invalid'
+        run: exit 1
+
       - name: Commit record if valid
         if: steps.handle-result.outputs.status != 'invalid'
         env:
