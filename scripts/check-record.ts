@@ -45,7 +45,8 @@ const INITIAL_RE   = /^[0-9]{81}$/      // initial puzzle: only 0-9 (no URL pre-
 // New format: M'SS"CC  |  Old format (script-generated): S"CC  (no minutes)
 const HEADER_RE     = /^(\d+) numbers, (\d+) touches in (\d+)'(\d{2})"(\d{2}) by (\S+)$/
 const HEADER_RE_OLD = /^(\d+) numbers, (\d+) touches in (\d+)"(\d{2}) by (\S+)$/
-const MOVE_RE   = /^(\d+): ([^#]+)# (\d+)T(\d+)"(\d{2}): (.*)$/
+// Touch time: 9"00  or  1'00"56
+const MOVE_RE   = /^(\d+): ([^#]+)# (\d+)T(?:(\d+)')?(\d+)"(\d{2}): (.*)$/
 
 // Box-cell notation (bc) → linear index 0-80
 // box 1-9, cell 1-9
@@ -185,13 +186,13 @@ function verifyBlock(block: string, blockIdx: number): { ok: boolean; touchCount
       ok = false
       continue
     }
-    const [, idx, annotation, t, sec, cc, gesture] = mm
+    const [, idx, annotation, t, moveMm, sec, cc, gesture] = mm
     if (parseInt(idx) !== i + 1) {
       err(`${label}: move index mismatch at line ${i + 1}: got ${idx}`)
       ok = false
     }
     sumTouches += parseInt(t)
-    sumMs      += parseInt(sec) * 1000 + parseInt(cc) * 10
+    sumMs += ((parseInt(moveMm || '0') * 60) + parseInt(sec)) * 1000 + parseInt(cc) * 10
 
     // Parse answer cells from annotation (format: "RCV,RCV,... = ...")
     const answerPart = annotation.split('=')[0].trim()
@@ -213,9 +214,10 @@ function verifyBlock(block: string, blockIdx: number): { ok: boolean; touchCount
 
     // ── Clue validation (requires sudoku-core lib) ───────────────────────────
     // Skip swipe moves — they span multiple boxes and aren't standard clue units.
-    // Skip old-format blocks — script-generated, gesture tracking state is unreliable.
+    // Always validate clues (including short time headers like 35"67). Skipping
+    // on isOldFormat hid empty pointers such as -62 before cell 62 was answered.
     const isSwipe = (gesture ?? '').trimStart().startsWith('swipe')
-    if (Grid && Solution && logicPart && answers.length > 0 && !isSwipe && !isOldFormat) {
+    if (Grid && Solution && logicPart && answers.length > 0 && !isSwipe) {
       const grid = new Grid(workingPuzzle)
       const moveLabel = `${label} move ${i + 1}`
       try {
@@ -244,15 +246,26 @@ function verifyBlock(block: string, blockIdx: number): { ok: boolean; touchCount
         for (const { answer, solution, grid: clueGrid } of clueChecks) {
           const targets = solution.getTargets()
 
-          // All pointer cells must be filled
-          for (const ptr of solution.getPointers()) {
-            if (ptr.isCell()) {
-              const ptrBc = ptr.getCells()[0]
-              if (clueGrid.getCellNumber(ptrBc) === 0) {
-                err(`${moveLabel}: pointer cell ${ptrBc} is empty in current puzzle state`)
+          // All pointer / fitter evidence cells must be filled (nested included).
+          const assertEvidenceFilled = (node: any, role: 'pointer' | 'fitter') => {
+            if (node.isCell()) {
+              const bc = node.getCells()[0]
+              if (bc && clueGrid.getCellNumber(bc) === 0) {
+                err(`${moveLabel}: ${role} cell ${bc} is empty in current puzzle state`)
                 ok = false
               }
+              return
             }
+            for (const ptr of node.getPointers()) assertEvidenceFilled(ptr, 'pointer')
+            for (const group of node.getFitters().values()) {
+              for (const fitter of group) assertEvidenceFilled(fitter, 'fitter')
+            }
+          }
+          for (const ptr of solution.getPointers()) {
+            assertEvidenceFilled(ptr, 'pointer')
+          }
+          for (const group of solution.getFitters().values()) {
+            for (const fitter of group) assertEvidenceFilled(fitter, 'fitter')
           }
 
           const answerBc = answer.slice(0, 2)
@@ -277,9 +290,7 @@ function verifyBlock(block: string, blockIdx: number): { ok: boolean; touchCount
       }
     }
 
-    // Apply answers to working puzzle state.
-    // Also apply gesture auto-fills (cells filled beyond the annotation answers,
-    // e.g. "b7@71,47" means 71 and 47 were also filled by this move).
+    // Apply answers only. Fit-ins are a staging overlay, never filled-in numbers.
     const puzzleArr = workingPuzzle.split('')
     for (const ans of answers) {
       puzzleArr[bcToIndex(ans)] = ans[2]
@@ -294,6 +305,8 @@ function verifyBlock(block: string, blockIdx: number): { ok: boolean; touchCount
       const raw = token.trim()
       // Skip tokens that contain '@' — these are "unit@startCell" pairs, not auto-fills
       if (raw.includes('@')) continue
+      // Cell-anchored units (62b6) are selections, not auto-fills.
+      if (/^[1-9]{2}[bcr][1-9]$/.test(raw)) continue
       if (/^[1-9][1-9]$/.test(raw)) {
         const cellIdx = bcToIndex(raw)
         if (puzzleArr[cellIdx] === '0' && finalLine[cellIdx] !== '0') {
@@ -307,11 +320,18 @@ function verifyBlock(block: string, blockIdx: number): { ok: boolean; touchCount
     workingPuzzle = puzzleArr.join('')
   }
 
-  // Every empty cell must be solved by exactly one annotation move or a gesture auto-fill
+  // Every empty cell must be solved by annotation answer or gesture auto-fill.
+  // Fit-ins never count as filled-in numbers.
   const allSolved = new Set([...solvedCells, ...gestureSolvedCells])
   const unsolved  = [...emptyCells].filter(c => !allSolved.has(c))
   const extra     = [...solvedCells].filter(c => !emptyCells.has(c))
-  if (unsolved.length > 0) {
+  if (solvedCells.size !== headerN && unsolved.length > 0) {
+    err(
+      `${label}: answered=${solvedCells.size} but N=${headerN}; ` +
+      `${unsolved.length} empty cell(s) never solved`
+    )
+    ok = false
+  } else if (unsolved.length > 0) {
     err(`${label}: ${unsolved.length} empty cell(s) never solved by any move`)
     ok = false
   }
